@@ -86,14 +86,11 @@ def benchmark_inference(rank, model, tokenizer, args):
         early_stop=True
     )
     
-    # Warmup - 使用torch.no_grad()节省显存
+    # Warmup
     if rank == 0:
         print('Warming up...')
-    with torch.no_grad():
-        for i in range(2):
-            _ = dllm.generate(input_ids, gen_length=args.gen_len, block_length=args.block_length)
-            # 立即清理显存
-            torch.cuda.empty_cache()
+    for i in range(2):
+        dllm.generate(input_ids, gen_length=args.gen_len, block_length=args.block_length)
     
     # 正式测试
     dist.barrier()
@@ -105,19 +102,13 @@ def benchmark_inference(rank, model, tokenizer, args):
     start_time = time.time()
     
     total_tokens = 0
-    first_output = None  # 只保存第一个输出用于展示
+    outputs = []
     
-    # 使用torch.no_grad()进行推理
-    with torch.no_grad():
-        for i in tqdm.trange(args.num_iter) if rank == 0 else range(args.num_iter):
-            out = dllm.generate(input_ids, gen_length=args.gen_len, block_length=args.block_length)
-            total_tokens += out.shape[1] - input_ids.shape[1]
-            if i == 0:
-                first_output = out.clone()  # 只保存第一个输出
-            # 每次迭代后清理显存
-            del out
-            if i % 1 == 0:  # 每次都清理
-                torch.cuda.empty_cache()
+    for i in tqdm.trange(args.num_iter) if rank == 0 else range(args.num_iter):
+        out = dllm.generate(input_ids, gen_length=args.gen_len, block_length=args.block_length)
+        total_tokens += out.shape[1] - input_ids.shape[1]
+        if i == 0:
+            outputs.append(out)
     
     stop_time = time.time()
     dist.barrier()
@@ -154,9 +145,9 @@ def benchmark_inference(rank, model, tokenizer, args):
             print(f'⚠️  Current: {tps:.2f} TPS, Target: 1000 TPS (Gap: {1000 - tps:.2f} TPS)')
         
         # 显示生成结果
-        if first_output is not None:
+        if outputs:
             generated_text = tokenizer.decode(
-                first_output[0, input_ids.shape[1]:],
+                outputs[0][0, input_ids.shape[1]:],
                 skip_special_tokens=False
             )
             print('\nGenerated text (first iteration):')
@@ -215,15 +206,11 @@ def main(world_size, rank, gpu_id, args):
         model_config = AutoConfig.from_pretrained(args.model_path, trust_remote_code=True)
         
         # 创建 LLaDA2.0 模型
-        model = FusedLLaDA2MoeModelLM(config=model_config)
+        model = FusedLLaDA2MoeModelLM(config=model_config).eval()
         model.load_weights(args.model_path, torch_dtype=torch.bfloat16)
         
-        # 确保所有参数都是 bfloat16，并设置为推理模式
-        model = model.to(torch.bfloat16).eval()
-        
-        # 禁用梯度计算以节省显存
-        for param in model.parameters():
-            param.requires_grad = False
+        # 确保所有参数都是 bfloat16
+        model = model.to(torch.bfloat16)
         
         # 如果使用多GPU，启用张量并行
         if args.tp_size > 1 and args.use_tp:
@@ -231,13 +218,13 @@ def main(world_size, rank, gpu_id, args):
                 print(f'Enabling tensor parallel with size {args.tp_size}')
             model.tensor_parallel(args.tp_size)
         
-        # 暂时禁用编译以节省显存 (可选)
-        # model.forward = torch.compile(
-        #     model.forward,
-        #     mode='reduce-overhead',
-        #     fullgraph=False,
-        #     dynamic=True
-        # )
+        # 编译模型以优化性能
+        model.forward = torch.compile(
+            model.forward,
+            mode='reduce-overhead',
+            fullgraph=False,
+            dynamic=True
+        )
         
         # 移动到设备
         model = model.to(device)
