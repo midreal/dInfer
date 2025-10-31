@@ -36,7 +36,7 @@ def convert_and_save(
 
 
     print("Building fused model...")
-    fused_model = FusedLLaDAMoEModelLM(config).to(device)
+    fused_model = FusedLLaDAMoEModelLM(config).to(device).to(torch.bfloat16)
     fused_state_dict = fused_model.state_dict()
 
     print("Mapping and fusing expert weights...")
